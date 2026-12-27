@@ -1,0 +1,1709 @@
+//@version=6
+indicator("Adamas+ Fast 6.3 | XAUUSD • OB & Structure", shorttitle = "Adamas 6.3", overlay = true, calc_bars_count = 2400, max_labels_count = 240, max_lines_count = 100, max_boxes_count = 30, max_bars_back = 16)
+// v6.3. Settings > Inputs > Calculation > Calculated bars controls the initial history.
+// Default 2400. Shorter history reduces startup cost and can change the initial market state.
+// Confirmed-only HTF packets. Initial M1 context ends at HTF[2], then normal updates start at HTF[1].
+// Apply as a NEW overlay on standard time candles. Pin to the symbol's price scale.
+// All drawings use the main price pane. Only the top-right table uses screen coordinates.
+// Times are close-confirmation times, not intrabar trade timestamps. No broker orders.
+// SL and TP are chart prices. The XAUUSD comparison uses the configured constant spread.
+
+// ADAMAS 0.1 | Shared close-only signal engine. Page numbers refer to PDF order.
+// Use standard time candles. A plan is published at its confirmation, never at its origin.
+const string G1 = "01   /   Frames · pp. 52–54"
+const string G2 = "02   /   Structure and candles"
+const string G3 = "03   /   Points of interest · pp. 28–60"
+const string G4 = "04   /   Plans and alerts"
+const string G5 = "05   /   Display and resources"
+string preset = input.string("Auto", "Frame set", options = ["Auto", "Day", "Short", "Long", "Custom"], group = G1, tooltip = "Auto pairs 1–5m with 1h/30m/15m, 6–30m with D/4h/1h, and larger charts below D with M/W/D. Use the PDF entry frames for closest correspondence.")
+string customH = input.timeframe("60", "Custom · main", group = G1)
+string customM = input.timeframe("30", "Custom · refine", group = G1)
+string customS = input.timeframe("15", "Custom · small", group = G1)
+string refine = input.string("Prefer", "Contained middle-frame OB", options = ["Off", "Prefer", "Require"], group = G1, tooltip = "Refines a main order block. Stop stays beyond the parent. A nested block must already exist when the parent is first reached.")
+bool smallGate = input.bool(false, "Require small structure to agree", group = G1)
+string confirmScale = input.string("Internal or external", "Chart CHOCH scale", options = ["Internal or external", "External only"], group = G1, tooltip = "Internal CHOCH uses the last chart swing that swept a valid prior pullback and then broke its intervening extreme. External uses the full leg.")
+bool confirmLTF = input.bool(true, "Wait for a later chart CHOCH", group = G1, tooltip = "If disabled, ordinary plans use the touch bar close. IFC, BCD and countertrend rejection still need a later CHOCH.")
+int eqTicks = input.int(2, "Equal-level tolerance · ticks", minval = 0, group = G2)
+string rjbRule = input.string("Joined bodies", "RJB equality · p. 38", options = ["Joined bodies", "Equal opens"], group = G2)
+bool movedOB = input.bool(true, "Allow displaced OB candle · p. 31", group = G2)
+string bankFilter = input.string("Double range", "BCD size vs prior four", options = ["Double range", "Double range and volume", "Engulf only"], group = G2)
+bool bankBody = input.bool(false, "BCD may engulf bodies instead of full ranges", group = G2)
+bool useOB = input.bool(true, "Order blocks · two visits", group = G3)
+bool useGap = input.bool(true, "Imbalance if no OB", group = G3)
+bool useRJ = input.bool(true, "Rejection if no OB", group = G3)
+bool useIFC = input.bool(true, "Institutional funding candle", group = G3)
+bool useBank = input.bool(true, "Bank candle", group = G3)
+bool useBB = input.bool(true, "Breaker", group = G3)
+bool useMB = input.bool(true, "Mitigation", group = G3)
+bool useFZ = input.bool(true, "Flip zone", group = G3)
+bool useFib = input.bool(true, "70–85% fallback if no OB", group = G3)
+bool counterRJ = input.bool(false, "Allow p. 38 countertrend RJB exception", group = G3, tooltip = "Overrides p. 69 only for a confirmed wick rejection targeting uncollected IDM or liquidity.")
+string routes = input.string("Both", "Entry method", options = ["Both", "Continuation", "After CHOCH"], group = G4)
+string targetMode = input.string("Swing", "Target", options = ["Swing", "Opposing POI", "Nearer of both"], group = G4)
+int bufferTicks = input.int(1, "Stop beyond main zone · ticks", minval = 1, group = G4)
+float minR = input.float(0.0, "Minimum reward / risk · 0 disables", minval = 0, step = 0.25, group = G4, tooltip = "The personal plan has no required minimum. Funded profiles enforce at least 3R.")
+bool preferredR = input.bool(false, "Use only the 5R–20R range · p. 64", group = G4, tooltip = "Optional guidance. Rejects other setups without moving the structural target.")
+bool sendPlans = input.bool(true, "Dynamic plan and exit alerts", group = G4)
+bool sendSteps = input.bool(false, "Dynamic structure and setup alerts", group = G4)
+bool panelOn = input.bool(true, "Status panel", group = G5)
+bool showStruct = input.bool(true, "Main BOS, CHOCH, swing and IDM", group = G5)
+bool showDetails = input.bool(false, "VIDM, IDMT, false breaks and pools", group = G5)
+bool showChart = input.bool(false, "Chart CHOCH markers", group = G5)
+bool showBands = input.bool(true, "Active areas", group = G5)
+bool showFib = input.bool(true, "Fallback grid", group = G5)
+int capacity = input.int(24, "Maximum main areas", minval = 12, maxval = 48, group = G5, tooltip = "Oldest areas roll off. Lower this if your account has a short calculation budget.")
+int historyLabels = input.int(55, "Event label budget", minval = 0, maxval = 120, group = G5)
+int drawings = input.int(7, "Current area boxes", minval = 1, maxval = 12, group = G5)
+color bull = input.color(#119D81, "Demand", inline = "c", group = G5)
+color bear = input.color(#D55568, "Supply", inline = "c", group = G5)
+const string G6 = "06   /   Entry · SL · TP   |   خطوط الصفقة"
+const string G7 = "07   /   XAUUSD   |   تقديرات حساب الذهب بالدولار"
+bool arabic = input.bool(true, "لوحة عربية   /   Arabic panel", group = G5)
+bool showSwings = input.bool(true, "Confirmed HH / HL / LH / LL and sweeps", group = G5, tooltip = "Printed on the confirmation bar. No backdating.")
+bool fixedStart = input.bool(false, "تثبيت بداية الحساب   /   Fixed history start", group = G5, tooltip = "Optional. To keep the same starting state when older candles load, choose a date inside the calculated history. On a reload the Calculated bars setting still limits the available history. Bars before this date will not contribute to the analysis.")
+int since = input.time(timestamp("01 Jan 2026 00:00 +0000"), "بداية الحساب   /   Start time", group = G5)
+bool chartLevels = input.bool(true, "خطوط الدخول والوقف والأهداف   /   Plan lines", group = G6)
+bool priceTags = input.bool(true, "تسميات الأسعار   /   Price labels", group = G6)
+int savedPlans = input.int(4, "عدد الصفقات المرسومة   /   Recent plans", minval = 1, maxval = 16, group = G6)
+int maxTP = input.int(3, "أقصى عدد أهداف   /   Maximum targets", minval = 1, maxval = 3, group = G6, tooltip = "The original TP stays final. Up to two distinct structural levels strictly between entry and final TP are milestones only. No partial fills or stop moves.")
+bool notifySteps = input.bool(false, "تنبيه الأهداف المرحلية   /   Notify intermediate TPs", group = G6)
+bool showCash = input.bool(true, "مقارنة الحجمين   /   Show XAUUSD estimates", group = G7)
+float balanceUSD = input.float(100.0, "رأس المال بالدولار   /   Balance", minval = 0.01, group = G7)
+int leverageX = input.int(100, "الرافعة   /   Leverage 1 : x", minval = 1, group = G7)
+float lotsA = input.float(0.01, "Lot A", minval = 0.0001, step = 0.01, inline = "sizes", group = G7)
+float lotsB = input.float(0.02, "Lot B", minval = 0.0001, step = 0.01, inline = "sizes", group = G7)
+float contractOz = input.float(100.0, "أونصة لكل لوت   /   oz per lot", minval = 0.0001, group = G7, tooltip = "Set the XAUUSD contract size from the broker's symbol specification.")
+float spreadUSD = input.float(0.20, "السبريد بالسعر   /   Ask minus Bid", minval = 0.0, step = 0.01, group = G7, tooltip = "3692.80 − 3692.60 = 0.20 USD per oz. All chart levels use chart prices. Cash estimates deduct this fixed spread once. No commission, swap, slippage or gap allowance.")
+string quoteType = input.string("Mid", "سعر الشارت   /   Chart quote", options = ["Mid", "Bid", "Ask"], group = G7, tooltip = "Only affects the estimated entry quote and margin. The same chart price basis is used at exit.")
+const string G8 = "08   /   تهيئة الدقيقة واقتراب السعر   ·   M1 / OB"
+string primeMode = input.string("Auto", "تهيئة الفريمات على الدقيقة   /   M1 history", options = ["Auto", "Main only", "Off"], group = G8, tooltip = "Auto uses native, already closed HTF history once on M1. Main only seeds the largest frame. Off restores the 6.2 starting state. No pre-window signals or virtual trades.")
+bool radarOn = input.bool(true, "رصد الاقتراب والارتداد   /   OB monitor", group = G8)
+float warnPx = input.float(2.00, "مسافة التنبيه المبكر   /   Early distance", minval = 0.0, step = 0.05, group = G8, tooltip = "Price units, not ticks. On gold 2.00 means $2 per oz. Set to zero to disable the outer band. Early events only occur outside the near band.")
+float nearPx = input.float(0.75, "هامش الاقتراب   /   Near distance", minval = 0.0, step = 0.05, group = G8, tooltip = "Price units measured from the closest wick to the OB. Zero requires actual contact for the independent bounce monitor.")
+int bounceBars = input.int(6, "مهلة تأكيد الارتداد بالشموع   /   Confirmation bars", minval = 1, maxval = 30, group = G8)
+bool nearPlans = input.bool(false, "قبول الاقتراب لبدء مراقبة دخول   /   Allow near setups", group = G8, tooltip = "Optional change to entry rules. An eligible OB may arm inside the tolerance. A later chart CHOCH is still mandatory. No synthetic visit, no change to stop or target calculation. Independent bounce markers never create a trade.")
+bool radarTags = input.bool(true, "إظهار علامات الاقتراب والارتداد   /   OB markers", group = G8)
+bool radarAlerts = input.bool(true, "تنبيهات الاقتراب والارتداد   /   Dynamic OB alerts", group = G8)
+float radarRadius = radarOn ? math.max(warnPx, nearPx) : nearPlans ? nearPx : 0.0
+bool dataOn = not fixedStart or time >= since
+color amber = #DD9A35
+float tick = syminfo.mintick
+float tol = tick * eqTicks
+int secs = timeframe.in_seconds()
+string profile = preset == "Auto" ? (secs <= 300 ? "Day" : secs <= 1800 ? "Short" : "Long") : preset
+string tfH = profile == "Day" ? "60" : profile == "Short" ? "1D" : profile == "Long" ? "1M" : customH
+string tfM = profile == "Day" ? "30" : profile == "Short" ? "240" : profile == "Long" ? "1W" : customM
+string tfS = profile == "Day" ? "15" : profile == "Short" ? "60" : profile == "Long" ? "1D" : customS
+if barstate.isfirst
+    if not chart.is_standard or na(secs) or not (secs < timeframe.in_seconds(tfS) and timeframe.in_seconds(tfS) < timeframe.in_seconds(tfM) and timeframe.in_seconds(tfM) < timeframe.in_seconds(tfH))
+        runtime.error("Use standard time bars and chart < small < middle < main. Try a 5-minute chart with Auto, or set Custom.")
+
+// Three previous-bar scalar packets. lookahead_on is safe only with the [1] offsets.
+[ht, ho, hh, hl, hc, hv, htBefore] = request.security(syminfo.tickerid, tfH, [time[1], open[1], high[1], low[1], close[1], volume[1], time[2]], gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_on)
+[mt, mo, mh, ml, mc, mtBefore] = request.security(syminfo.tickerid, tfM, [time[1], open[1], high[1], low[1], close[1], time[2]], gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_on)
+[st, so, sh, sl, sc, stBefore] = request.security(syminfo.tickerid, tfS, [time[1], open[1], high[1], low[1], close[1], time[2]], gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_on)
+
+type Candle
+    int t
+    float o
+    float h
+    float l
+    float c
+    float v
+
+// Mirror one comparison set for the two directions. All stored prices are real prices.
+front(Candle b, int d) =>
+    d == 1 ? b.h : b.l
+back(Candle b, int d) =>
+    d == 1 ? b.l : b.h
+beyond(float x, float y, int d) =>
+    (x - y) * d > 0
+fmt(float x) =>
+    na(x) ? "—" : str.tostring(x, format.mintick)
+sideName(int d) =>
+    d == 1 ? "Long" : d == -1 ? "Short" : "Waiting"
+
+type Market
+    Candle prev
+    Candle mother
+    Candle base
+    Candle peak
+    Candle floorBar
+    Candle dip
+    int dir = 0
+    bool realBase = false
+    bool pulling = false
+    bool nested = false
+    bool took = false
+    bool ran = false
+    bool failedTurn = false
+    float ceiling
+    float idm
+    int idmTime
+    float eng
+    float trap
+    float objective
+    int serial = 0
+    int event = 0
+    int wick = 0
+    int vid = 0
+    bool inner = false
+    bool falseBreak = false
+    bool engHit = false
+    bool delayed = false
+    bool wickBase = false
+    bool wickGoal = false
+    bool typeOne = false
+    bool wasBreaker = false
+    float crossed
+    int origin
+    int priorBreak = 0
+    float priorPrice
+
+method startLeg(Market m, int d, Candle anchor, Candle tip, bool known) =>
+    m.dir := d
+    m.base := anchor
+    m.peak := tip
+    m.realBase := known
+    m.mother := tip
+    m.floorBar := tip
+    m.dip := tip
+    m.pulling := false
+    m.nested := false
+    m.ran := false
+    m.failedTurn := false
+    m.took := false
+    m.ceiling := na
+    m.idm := na
+    m.idmTime := na
+    m.eng := na
+    m.trap := na
+    m.objective := na
+    m.wickBase := false
+    m.wickGoal := false
+    m.serial += 1
+    m.origin := anchor.t
+    m.serial
+
+// pp. 9–27 and 42–44. No symmetric pivot or historical marker offset.
+method step(Market m, Candle b, bool diagnostics = true) =>
+    m.event := 0
+    if diagnostics
+        m.vid := 0
+        m.wick := 0
+        m.inner := false
+        m.engHit := false
+        m.delayed := false
+        m.falseBreak := false
+        m.crossed := na
+    Candle a = m.prev
+    if na(a)
+        m.mother := b
+    else if m.dir == 0
+        if b.c > m.mother.h or b.c < m.mother.l
+            int seed = b.c > m.mother.h ? 1 : -1
+            Candle first = beyond(back(b, seed), back(m.mother, seed), -seed) ? b : m.mother
+            m.startLeg(seed, first, b, false)
+        else if b.h > m.mother.h or b.l < m.mother.l
+            m.mother := b
+    else
+        int d = m.dir
+        float f = front(b, d)
+        float r = back(b, d)
+        float root = back(m.base, d)
+        float top = front(m.peak, d)
+        bool crossedBase = beyond(b.c, root, -d)
+        bool hitBase = beyond(r, root, -d)
+        bool hitID = not m.took and beyond(r, m.idm, -d)
+        bool hitGoal = m.took and beyond(f, m.objective, d)
+        bool breakGoal = m.took and beyond(b.c, m.objective, d)
+        if diagnostics
+            if hitBase and not crossedBase and m.realBase
+                m.wick := d
+                m.wickBase := true
+            if hitGoal and not breakGoal
+                m.wick := -d
+                m.wickGoal := true
+            if not na(m.eng) and beyond(r, m.eng, -d)
+                m.engHit := true
+                m.eng := na
+        if crossedBase
+            m.wick := 0
+            // Close beats a simultaneous wick. A seed is never advertised as CHOCH.
+            m.event := m.realBase ? -2 * d : 0
+            if diagnostics
+                m.delayed := m.wickBase
+                m.crossed := root
+                m.wasBreaker := (m.ran and not m.failedTurn) or m.wickGoal or hitGoal or beyond(f, top, d)
+            Candle anchor = beyond(f, top, d) ? b : m.peak
+            m.startLeg(-d, anchor, b, m.realBase)
+        else if breakGoal
+            m.wick := 0
+            m.event := d
+            if diagnostics
+                m.delayed := m.wickGoal
+                m.crossed := m.objective
+            Candle newBase = beyond(r, back(m.floorBar, d), -d) ? b : m.floorBar
+            m.startLeg(d, newBase, b, true)
+            m.ran := true
+        else if m.took
+            if diagnostics and beyond(f, front(a, d), d) and not hitGoal and b.t > m.floorBar.t
+                m.failedTurn := true
+            if beyond(r, back(m.floorBar, d), -d)
+                m.floorBar := b
+            if beyond(f, top, d)
+                m.peak := b
+                m.ran := true
+        else if hitID
+            m.took := true
+            m.objective := top
+            m.floorBar := b
+            m.pulling := false
+            m.trap := na
+            if not beyond(b.c, m.idm, -d)
+                m.wick := d
+            if beyond(f, top, d)
+                m.peak := b
+                m.ran := true
+                // A simultaneous sweep and close cannot prove event order.
+                if beyond(b.c, top, d)
+                    m.objective := f
+                else
+                    m.wickGoal := true
+                    m.wick := -d
+
+        else
+            bool push = beyond(f, top, d)
+            bool correction = beyond(r, back(m.mother, d), -d)
+            bool type1 = beyond(front(a, d), front(m.mother, d), d) and not beyond(a.c, front(m.mother, d), d) and beyond(r, back(a, d), -d)
+            if diagnostics and not na(m.trap) and beyond(r, m.trap, -d)
+                m.inner := true
+                m.trap := na
+            if not m.pulling and (correction or type1)
+                m.pulling := true
+                m.dip := b
+                m.ceiling := top
+                m.typeOne := type1
+            else if m.pulling
+                if beyond(r, back(m.dip, d), -d)
+                    m.dip := b
+                else if correction and not push and beyond(r, back(m.dip, d), d)
+                    m.trap := r
+                bool turn = b.t > m.dip.t and beyond(f, front(m.dip, d), d)
+                if turn or (push and beyond(b.c, top, d))
+                    m.failedTurn := not push
+                    float candidate = back(m.dip, d)
+                    if m.nested and not beyond(f, m.ceiling, d)
+                        m.trap := candidate
+                    else if beyond(candidate, root, d)
+                        m.idm := candidate
+                        m.idmTime := m.dip.t
+                        m.serial += 1
+                        if diagnostics
+                            m.vid := m.typeOne ? 1 : 2
+                            if na(m.eng)
+                                m.eng := candidate
+                        m.nested := not beyond(f, m.ceiling, d)
+                        m.falseBreak := push
+                    m.pulling := false
+            if push
+                m.peak := b
+                m.ran := true
+                m.nested := false
+                m.failedTurn := false
+                m.trap := na
+
+            // Inside bars keep the enclosing candle. An impulse wick is R/S/D type 1.
+            if correction or beyond(f, front(m.mother, d), d)
+                if not (beyond(f, front(m.mother, d), d) and not beyond(b.c, front(m.mother, d), d) and not correction)
+                    m.mother := b
+    m.prev := b
+    m.event
+
+// The area book holds prices, never drawing IDs. New zones start on publication.
+const int OB = 1
+const int IMB = 2
+const int OF = 3
+const int IFC = 4
+const int BCD = 5
+const int RJB = 6
+const int BB = 7
+const int MB = 8
+const int FZ = 9
+const int FIB = 10
+kindName(int k) =>
+    switch k
+        1 => "OB"
+        2 => "IMB"
+        3 => "OF"
+        4 => "IFC"
+        5 => "BCD"
+        6 => "RJB"
+        7 => "BB"
+        8 => "MB"
+        9 => "FZ"
+        10 => "FIB"
+        => "—"
+
+type Area
+    int kind
+    int d
+    float lo
+    float hi
+    int born
+    int pub
+    int hits = 0
+    bool inside = false
+    bool away = false
+    bool valid = true
+    int role = 0
+    int cycle = 0
+    float subLo
+    float subHi
+    Area subRef
+    bool departed = false
+    bool fired = false
+    int phase = 0
+
+prox(Area z) =>
+    z.d == 1 ? z.hi : z.lo
+distal(Area z) =>
+    z.d == 1 ? z.lo : z.hi
+overlap(float l, float h, float zl, float zh) =>
+    h >= zl and l <= zh
+method put(array<Area> book, int k, int d, float l, float h, int born, float last, int cap) =>
+    if h > l and not na(born)
+        if book.size() >= cap
+            Area oldest = book.shift()
+            oldest.valid := false
+        Area z = Area.new(k, d, l, h, born, time)
+        z.away := beyond(last, prox(z), d)
+        book.push(z)
+    book.size()
+
+// p. 32. Approach from the correct side. Count visits, not consecutive bars.
+method visit(Area z, float l, float h, float c) =>
+    bool hit = overlap(l, h, z.lo, z.hi)
+    bool fresh = hit and z.away and not z.inside
+    if not hit and beyond(c, prox(z), z.d)
+        z.departed := true
+    if fresh
+        z.hits += 1
+        z.fired := false
+    z.inside := hit
+    if beyond(c, prox(z), z.d)
+        z.away := true
+    bool filled = z.kind == IMB and (z.d == 1 ? l <= z.lo : h >= z.hi)
+    if beyond(c, distal(z), -z.d) or filled or (z.kind == OB and z.hits > 2)
+        z.valid := false
+    fresh and z.valid
+
+type History
+    Candle one
+    Candle two
+    Candle three
+    Candle four
+    float flowH
+    float flowL
+    int flowSide = 0
+    int flowTime
+    float ph
+    float pl
+    float buyPool
+    float sellPool
+    bool pairH = false
+    bool pairL = false
+    bool ranging = false
+    float rangeH
+    float rangeL
+    string notes = ""
+    float rLo
+    float rHi
+    int rSide = 0
+    int rTime
+    int doubleTime
+    int doubleDir = 0
+
+// pp. 28–33. The first non-overlapping 1/3 range defines the gap.
+// If the sweep was displaced one or two bars, relocate to the gap's first candle.
+method gaps(History q, Candle b, array<Area> book, bool main, int cap) =>
+    Candle x = q.two
+    Candle y = q.three
+    Candle w = q.four
+    if not na(y)
+        int d = b.l > x.h ? 1 : b.h < x.l ? -1 : 0
+        if d != 0
+            float gl = d == 1 ? x.h : b.h
+            float gh = d == 1 ? b.l : x.l
+            if main
+                book.put(IMB, d, gl, gh, x.t, b.c, cap)
+            bool sweptHere = beyond(back(x, d), back(y, d), -d)
+            bool earlier = not na(w) and beyond(back(y, d), back(w, d), -d)
+            bool relocated = movedOB and (earlier or (q.doubleDir == d and not na(w) and q.doubleTime == w.t))
+            if (sweptHere or relocated) and beyond(q.one.c, front(x, d), d)
+                book.put(OB, d, x.l, x.h, x.t, b.c, cap)
+    if not na(w)
+        q.doubleDir := y.l < w.l ? 1 : y.h > w.h ? -1 : 0
+        q.doubleTime := y.t
+    book.size()
+
+// pp. 13, 39–43. One right bar confirms a display pivot. It never sets BOS/CHOCH.
+method liquidity(History q, Candle b, int d) =>
+    Candle a = q.one
+    Candle x = q.two
+    q.notes := ""
+    if b.h > q.buyPool
+        q.notes += "BSL swept "
+        q.buyPool := na
+    if b.l < q.sellPool
+        q.notes += "SSL swept "
+        q.sellPool := na
+    if q.ranging and (b.c > q.rangeH + tol or b.c < q.rangeL - tol)
+        q.ranging := false
+        q.pairH := false
+        q.pairL := false
+    if not na(x)
+        if a.h >= x.h and a.h > b.h
+            q.pairH := math.abs(a.h - q.ph) <= tol
+            if not na(q.ph)
+                q.notes += q.pairH ? "EP " : a.h > q.ph ? "HH " : "LH / UT "
+                if q.pairH or a.h < q.ph
+                    q.buyPool := math.max(a.h, q.ph)
+                    q.notes += d < 0 ? "DLQY " : ""
+            q.ph := a.h
+        if a.l <= x.l and a.l < b.l
+            q.pairL := math.abs(a.l - q.pl) <= tol
+            if not na(q.pl)
+                q.notes += q.pairL ? "EB " : a.l < q.pl ? "LL " : "HL / UB "
+                if q.pairL or a.l > q.pl
+                    q.sellPool := math.min(a.l, q.pl)
+                    q.notes += d > 0 ? "UDQY " : ""
+            q.pl := a.l
+        if q.pairH and q.pairL and not q.ranging and b.c <= q.ph + tol and b.c >= q.pl - tol
+            q.rangeH := q.ph
+            q.rangeL := q.pl
+            q.ranging := true
+            q.notes += d > 0 ? "ULQY" : "DCLQY"
+    q.notes
+
+method record(History q, Candle b) =>
+    q.four := q.three
+    q.three := q.two
+    q.two := q.one
+    q.one := b
+    b.t
+
+// pp. 30, 34–38, 44, 47–48. These detectors operate on completed main candles.
+method specials(History q, Candle b, Market m, array<Area> book, int priorDir, Candle priorRoot, Candle priorTip) =>
+    Candle a = q.one
+    Candle x = q.two
+    Candle y = q.three
+    Candle w = q.four
+    int sign = b.c > b.o ? 1 : b.c < b.o ? -1 : 0
+    if sign != 0
+        if q.flowSide != sign
+            if q.flowSide != 0
+                book.put(OF, sign, q.flowL, q.flowH, q.flowTime, b.c, capacity)
+            q.flowTime := b.t
+            q.flowH := b.h
+            q.flowL := b.l
+            q.flowSide := sign
+        else
+            q.flowH := math.max(q.flowH, b.h)
+            q.flowL := math.min(q.flowL, b.l)
+    if m.wick != 0
+        book.put(IFC, m.wick, b.l, b.h, b.t, b.c, capacity)
+    if math.abs(m.event) == 2
+        // The broken protected pivot candle is the return area. p. 35 includes a wick run.
+        book.put(m.wasBreaker ? BB : MB, m.dir, priorRoot.l, priorRoot.h, priorRoot.t, b.c, capacity)
+    if not na(a)
+        bool lineUp = math.abs(b.o - (rjbRule == "Equal opens" ? a.o : a.c)) <= tol
+        int r = a.c < a.o and sign > 0 ? 1 : a.c > a.o and sign < 0 ? -1 : 0
+        if lineUp and r != 0
+            float bodyA = r == 1 ? math.min(a.o, a.c) : math.max(a.o, a.c)
+            float bodyB = r == 1 ? math.min(b.o, b.c) : math.max(b.o, b.c)
+            float tailA = math.abs(bodyA - back(a, r))
+            float tailB = math.abs(bodyB - back(b, r))
+            float edge = r == 1 ? math.min(a.l, b.l) : math.max(a.h, b.h)
+            float join = r == 1 ? math.min(bodyA, bodyB) : math.max(bodyA, bodyB)
+            if tailA > 0 and tailB > 0 and math.abs(tailA - tailB) >= tick * 0.99
+                q.rLo := math.min(edge, join)
+                q.rHi := math.max(edge, join)
+                q.rTime := back(a, r) == edge ? a.t : b.t
+                q.rSide := r
+                bool atTip = not na(priorTip) and (priorTip.t == a.t or m.peak.t == b.t) and r == -priorDir
+                if atTip and counterRJ and m.realBase and not m.took and not na(m.idm)
+                    book.put(RJB, r, q.rLo, q.rHi, q.rTime, b.c, capacity)
+    if q.rSide != 0 and m.realBase
+        bool atRoot = q.rSide == m.dir and m.base.t == q.rTime
+        bool atGoal = m.took and q.rSide == -m.dir and m.peak.t == q.rTime
+        if atRoot or atGoal
+            book.put(RJB, q.rSide, q.rLo, q.rHi, q.rTime, b.c, capacity)
+            q.rSide := 0
+    if not na(w) and priorDir == sign and sign != 0
+        float fourHigh = math.max(a.h, x.h, y.h, w.h)
+        float fourLow = math.min(a.l, x.l, y.l, w.l)
+        float bodyHi = math.max(a.o, a.c, x.o, x.c, y.o, y.c, w.o, w.c)
+        float bodyLo = math.min(a.o, a.c, x.o, x.c, y.o, y.c, w.o, w.c)
+        bool engulf = bankBody ? math.max(b.o, b.c) >= bodyHi and math.min(b.o, b.c) <= bodyLo : b.h >= fourHigh and b.l <= fourLow
+        bool grab = sign == 1 ? b.l < a.l and b.l < b.o : b.h > a.h and b.h > b.o
+        float twiceRange = (a.h - a.l + x.h - x.l + y.h - y.l + w.h - w.l) * 0.5
+        bool big = bankFilter == "Engulf only" or b.h - b.l >= twiceRange
+        bool volOK = bankFilter != "Double range and volume" or b.v >= (a.v + x.v + y.v + w.v) * 0.5
+        if engulf and grab and big and volOK
+            book.put(BCD, sign, sign == 1 ? b.l : b.o, sign == 1 ? b.o : b.h, b.t, b.c, capacity)
+    book.size()
+
+// pp. 49–51. Track the opposing main reaction, old-trend test, bounce,
+// failure and later structural reversal as distinct, time-ordered observations.
+type Reaction
+    int d = 0
+    int started
+    float limitPx
+    float level
+    int testBar
+    float testLimit
+    float testNear
+    int bounce
+    float turnLo
+    float turnHi
+    int turnTime
+    bool broken = false
+    int brokenTime
+
+method begin(Reaction a, Area z) =>
+    a.d := z.d
+    a.started := bar_index
+    a.limitPx := distal(z)
+    a.level := prox(z)
+    a.testBar := na
+    a.bounce := na
+    a.broken := false
+    a.d
+
+method react(Reaction a, Area z, int d) =>
+    if a.d == -d and z.d == d and bar_index > a.started and not a.broken and na(a.bounce)
+        a.testBar := bar_index
+        a.testLimit := distal(z)
+        a.testNear := prox(z)
+    a.d
+
+method follow(Reaction a, int d) =>
+    if a.d != 0 and beyond(close, a.limitPx, -a.d)
+        a.d := 0
+    if a.d == -d and not na(a.testBar) and bar_index > a.testBar and not a.broken
+        if na(a.bounce)
+            if beyond(close, a.testNear, d)
+                a.bounce := bar_index
+                a.turnLo := low
+                a.turnHi := high
+                a.turnTime := time
+            else if beyond(close, a.testLimit, -d)
+                a.testBar := na
+        else if beyond(close, a.testLimit, -d)
+            a.broken := true
+            a.brokenTime := time_close
+        else if d == 1 ? high > a.turnHi : low < a.turnLo
+            a.turnLo := low
+            a.turnHi := high
+            a.turnTime := time
+    a.d
+
+type Setup
+    int serial = -1
+    int d = 0
+    bool swept = false
+    bool reversal = false
+    bool noFlip = false
+    float gate
+    float goal
+    float root
+    Area firstOB
+    Area deepOB
+    bool hasOB = false
+    bool exhausted = false
+    int flipTime
+    float f70
+    float f75
+    float f80
+    float f85
+
+// Middle-frame refinement is price containment, with independent touch/expiry.
+method refineOB(Area z, array<Area> midBook) =>
+    z.subLo := na
+    z.subHi := na
+    z.subRef := na
+    if refine != "Off" and midBook.size() > 0
+        for i = midBook.size() - 1 to 0
+            Area sub = midBook.get(i)
+            if sub.d == z.d and sub.valid and sub.lo >= z.lo and sub.hi <= z.hi and sub.born >= z.born
+                z.subRef := sub
+                z.subLo := sub.lo
+                z.subHi := sub.hi
+                break
+    z.subLo
+
+method resetSetup(Setup s, Market m, bool reversal) =>
+    s.serial := m.serial
+    s.d := m.dir
+    s.swept := false
+    s.reversal := reversal
+    s.gate := m.idm
+    s.root := back(m.base, m.dir)
+    s.goal := m.took ? m.objective : front(m.peak, m.dir)
+    s.hasOB := false
+    s.firstOB := na
+    s.deepOB := na
+    s.exhausted := false
+    s.serial
+
+// pp. 33, 45–46. Snapshot two OB identities once. Never promote a middle
+// block after its nearer neighbor expires. Fib anchors are frozen at the sweep.
+method lockZones(Setup s, Market m, array<Area> book, array<Area> midBook) =>
+    s.swept := true
+    int d = s.d
+    Area nearest = na
+    Area deepest = na
+    if book.size() > 0
+        for z in book
+            if z.kind == OB and z.valid and z.d == d and z.born >= m.origin and (not s.reversal or z.born < m.idmTime) and beyond(s.gate, prox(z), d) and not beyond(s.root, distal(z), d)
+                if na(nearest) or beyond(prox(z), prox(nearest), d)
+                    nearest := z
+                if na(deepest) or beyond(distal(z), distal(deepest), -d)
+                    deepest := z
+    s.hasOB := not na(nearest)
+    if s.hasOB
+        nearest.role := 1
+        nearest.cycle := s.serial
+        if nearest.born != deepest.born
+            nearest.refineOB(midBook)
+        deepest.role := 2
+        deepest.cycle := s.serial
+        deepest.refineOB(midBook)
+        s.firstOB := nearest
+        s.deepOB := deepest
+    float width = s.root - s.goal
+    s.f70 := math.round_to_mintick(s.goal + 0.70 * width)
+    s.f75 := math.round_to_mintick(s.goal + 0.75 * width)
+    s.f80 := math.round_to_mintick(s.goal + 0.80 * width)
+    s.f85 := math.round_to_mintick(s.goal + 0.85 * width)
+    if not s.hasOB and useFib
+        book.put(FIB, d, math.min(s.f70, s.f85), math.max(s.f70, s.f85), m.origin, close[1], capacity)
+        if book.size() > 0
+            Area fib = book.last()
+            if fib.kind == FIB
+                fib.cycle := s.serial
+                fib.away := true
+    s.swept
+
+
+// Chart-only internal structure, pp. 17, 22–27, 54. A reversal through a
+// protected pullback is distinct from crossing an arbitrary chart pivot.
+type Internal
+    float pivot
+    float tip
+    float turning
+    float test
+    float shield
+    float pending
+    float pivotHigh
+    float pendingTop
+    int sweptAt
+    bool waiting = false
+
+method observe(Internal u, int d, Candle b, Candle a, Candle x) =>
+    float r = back(b, d)
+    float f = front(b, d)
+    bool changed = not na(u.shield) and beyond(b.c, u.shield, -d)
+    if changed
+        u.shield := na
+        u.pivot := na
+        u.tip := na
+        u.pending := na
+        u.waiting := false
+    if not na(x)
+        bool turn = beyond(back(a, d), back(x, d), -d) and beyond(r, back(a, d), d)
+        if turn
+            u.pending := back(a, d)
+            u.pivotHigh := front(a, d)
+            u.pendingTop := front(x, d)
+        if not na(u.pending) and beyond(r, u.pending, -d)
+            u.pending := na
+        bool resumed = not na(u.pending) and beyond(f, u.pivotHigh, d)
+        if u.waiting
+            if beyond(r, u.turning, -d)
+                u.turning := r
+            if bar_index > u.sweptAt and beyond(b.c, u.test, d)
+                u.shield := u.turning
+                u.waiting := false
+                u.pivot := na
+                u.tip := na
+            else if resumed and beyond(u.pivot, u.pending, d) and beyond(f, u.pendingTop, d) and bar_index > u.sweptAt + 1
+                // A fresh inner wave can form before the external leg breaks.
+                u.waiting := false
+                u.pivot := u.pending
+                u.tip := f
+                u.pending := na
+        else if not na(u.pivot) and beyond(r, u.pivot, -d)
+            u.waiting := true
+            u.sweptAt := bar_index
+            u.turning := r
+            u.test := beyond(f, u.tip, d) ? f : u.tip
+            u.pending := na
+        else
+            if resumed and (na(u.tip) or beyond(f, u.tip, d))
+                u.pivot := u.pending
+                u.tip := f
+                u.pending := na
+            if not na(u.pivot) and beyond(f, u.tip, d)
+                u.tip := f
+    changed
+
+var Internal upMicro = Internal.new()
+var Internal downMicro = Internal.new()
+var Candle priorChart = na
+var Candle olderChart = na
+int microEvent = 0
+// One immutable candle is shared by both internal streams and the chart structure.
+bool chartReady = dataOn and barstate.isconfirmed
+Candle curr = chartReady ? Candle.new(time, open, high, low, close, volume) : na
+if chartReady and confirmScale == "Internal or external"
+    bool lostLow = upMicro.observe(1, curr, priorChart, olderChart)
+    bool lostHigh = downMicro.observe(-1, curr, priorChart, olderChart)
+    microEvent := lostLow and not lostHigh ? -2 : lostHigh and not lostLow ? 2 : 0
+    olderChart := priorChart
+    priorChart := curr
+
+
+type Watch
+    Area zone
+    int at
+    int cycle
+    int d
+    float stop
+    float target
+    bool exceptional = false
+    bool fromNear = false
+    bool needChange = false
+    int priority
+    bool active = false
+
+type Result
+    Area choice
+    int rank = 0
+    float opp
+    bool veto = false
+    bool flipLost = false
+    float counterTarget
+    bool exceptional = false
+
+    Area upZone
+    Area downZone
+    int upStage = 0
+    int downStage = 0
+    float upGap
+    float downGap
+
+// Display-only OB events. Stages are local to an area and reset only on a full
+// departure from the outer band. A skipped band is not reconstructed intrabar.
+// One cue per side per bar, with physical contact ahead of near, then early.
+method flagOB(Result pick, Area z, int stage, float gap) =>
+    if stage > z.phase
+        z.phase := stage
+        if z.d == 1
+            if stage > pick.upStage or (stage == pick.upStage and gap < pick.upGap)
+                pick.upZone := z
+                pick.upStage := stage
+                pick.upGap := gap
+        else
+            if stage > pick.downStage or (stage == pick.downStage and gap < pick.downGap)
+                pick.downZone := z
+                pick.downStage := stage
+                pick.downGap := gap
+    z.phase
+
+type Bounce
+    Area zone
+    int at
+    float trigger
+    float edge
+    int lastAt
+    float lastEdge
+    bool active = false
+
+// A later confirmed candle must close through the approach candle's high / low
+// and beyond the near edge of the zone. Ignore a broken, retired or expired OB.
+method advance(Bounce b, int d, Area cue, int stage) =>
+    bool firedNow = false
+    if b.active
+        if not b.zone.valid or bar_index - b.at > bounceBars or beyond(close, distal(b.zone), -d)
+            b.active := false
+        else if bar_index > b.at and beyond(close, b.trigger, d) and beyond(close, b.edge, d)
+            firedNow := true
+            b.active := false
+            b.lastAt := time_close
+            b.lastEdge := b.edge
+        else if bar_index - b.at >= bounceBars
+            b.active := false
+    if stage >= 2 and not na(cue) and cue.valid and not firedNow
+        // A physical touch after a near miss keeps the original reference
+        // unless the previous watch already expired or a new episode started.
+        if not b.active or stage == 2 or b.zone.pub != cue.pub or b.zone.born != cue.born
+            b.zone := cue
+            b.at := bar_index
+            b.edge := prox(cue)
+            b.trigger := d == 1 ? math.max(high, b.edge) : math.min(low, b.edge)
+            b.active := true
+    firedNow
+
+// Grades resolve simultaneous touches only. No score can waive the IDM condition.
+rankZone(Area z, Setup s, Market m) =>
+    int k = z.kind
+    bool inLeg = z.born >= m.origin and not beyond(s.root, distal(z), s.d)
+    bool behind = beyond(s.gate, prox(z), s.d)
+    bool selectedOB = k == OB and z.cycle == s.serial and z.role != 0
+    bool fallback = s.reversal and s.noFlip
+    int rank = 0
+    if k == FZ and useFZ and s.reversal and not s.noFlip and behind and z.born == s.flipTime
+        rank := 100
+    else if selectedOB and useOB and (not fallback or z.role == 2)
+        rank := z.role == 2 ? 91 : 90
+    else if k == FIB and z.cycle == s.serial and not s.hasOB and useFib
+        rank := 10
+    else if s.reversal and na(s.flipTime) and not fallback and not s.hasOB and inLeg and behind and z.born < m.idmTime and (k == OF or (k == IMB and useGap))
+        rank := 82
+    else if not fallback and behind
+        if k == BB and useBB
+            rank := 80
+        else if k == MB and useMB
+            rank := 79
+        else if k == IFC and useIFC
+            rank := 75
+        else if k == BCD and useBank and inLeg
+            rank := 70
+        else if k == RJB and useRJ and not s.hasOB and inLeg
+            rank := 65
+        else if k == IMB and useGap and not s.hasOB and inLeg
+            rank := 60
+    rank
+
+// A zone on the clear side stays unchanged until its near edge is touched.
+// Cache the highest dormant demand and lowest dormant supply. The other zones
+// are always visited in descending book order. A deletion cannot invalidate a
+// lower pending index. The next call sees a size change and rebuilds the list.
+// Main publications and sweeps force refresh even if a capped append kept size.
+method scan(array<Area> book, Setup s, Market m, Reaction rx, History q, bool eligible, bool refresh = true) =>
+    var array<int> nearby = array.new<int>()
+    var int indexedSize = -1
+    var float demandEdge = na
+    var float supplyEdge = na
+    var float parkedOpp = na
+    var Result res = Result.new()
+    int d = m.dir
+    int total = book.size()
+    bool rebuild = refresh or total != indexedSize or low <= demandEdge or high >= supplyEdge
+    if rebuild
+        indexedSize := total
+        nearby.clear()
+        demandEdge := na
+        supplyEdge := na
+        parkedOpp := na
+    if radarOn
+        res.upStage := 0
+        res.downStage := 0
+        res.upZone := na
+        res.downZone := na
+    res.choice := na
+    res.rank := 0
+    res.opp := parkedOpp
+    res.veto := false
+    res.flipLost := false
+    res.counterTarget := na
+    res.exceptional := false
+    int checks = rebuild ? total : nearby.size()
+    if checks > 0
+        for pos = 0 to checks - 1
+            int i = rebuild ? total - 1 - pos : nearby.get(pos)
+            Area z = book.get(i)
+            int k = z.kind
+            if k == FIB and z.cycle != s.serial
+                z.valid := false
+                book.remove(i)
+                continue
+            // Price is entirely on the approach side. Skip visit/rank work.
+            bool clearSide = z.d == 1 ? low > z.hi : high < z.lo
+            if clearSide
+                bool monitor = k == OB and radarRadius > 0
+                float gap = monitor ? (z.d == 1 ? low - z.hi : z.lo - high) : na
+                bool inBand = monitor and gap <= radarRadius
+                if not inBand and z.phase != 0
+                    z.phase := 0
+                if inBand and z.away and z.pub < time
+                    if radarOn
+                        res.flagOB(z, gap <= nearPx ? 2 : 1, gap)
+                    // Near contact can only arm the normal continuation or
+                    // reversal route. It never fakes a visit, sweep or reaction.
+                    if nearPlans and gap <= nearPx and eligible and z.d == d and not z.inside and not z.fired and z.hits < 2
+                        bool hasSub = not na(z.subLo) and not na(z.subRef) and z.subRef.valid
+                        bool nearSub = hasSub ? (d == 1 ? low - z.subHi : z.subLo - high) <= nearPx : refine != "Require"
+                        int score = rankZone(z, s, m)
+                        if nearSub and score > res.rank
+                            res.choice := z
+                            res.rank := score
+                if not z.departed or z.inside or not z.away
+                    z.inside := false
+                    z.departed := true
+                    z.away := true
+                if rebuild
+                    // Keep the small set inside the watch band active. Park
+                    // everything else until a wick reaches the expanded edge.
+                    if inBand
+                        nearby.push(i)
+                    else
+                        float bound = z.d == 1 ? z.hi + (monitor ? radarRadius : 0.0) : z.lo - (monitor ? radarRadius : 0.0)
+                        if z.d == 1
+                            if na(demandEdge) or bound > demandEdge
+                                demandEdge := bound
+                        else if na(supplyEdge) or bound < supplyEdge
+                            supplyEdge := bound
+                if targetMode != "Swing" and z.d == -d and k != FZ and k != FIB
+                    float edge = prox(z)
+                    if na(res.opp) or beyond(res.opp, edge, d)
+                        res.opp := edge
+                    if rebuild and not inBand and (na(parkedOpp) or beyond(parkedOpp, edge, d))
+                        parkedOpp := edge
+                continue
+            if rebuild
+                nearby.push(i)
+            bool fresh = z.visit(low, high, close)
+            if k == FZ and fresh and z.born == s.flipTime and s.reversal and (not s.swept or not beyond(s.gate, prox(z), d))
+                z.valid := false
+                s.noFlip := true
+                res.flipLost := true
+            if not z.valid
+                book.remove(i)
+            else
+                if radarOn and fresh and k == OB and z.pub < time
+                    res.flagOB(z, 3, 0.0)
+                bool primary = k == OB or k == IMB or k == OF or k == RJB or k == BB or k == MB or k == BCD or k == IFC
+                if z.d == -d and primary
+                    if z.away and beyond(prox(z), close, d) and (na(res.opp) or beyond(res.opp, prox(z), d))
+                        res.opp := prox(z)
+                    bool substantial = z.departed and z.born < m.origin and (na(s.gate) or beyond(prox(z), s.gate, d))
+                    if substantial and z.inside and z.away
+                        res.veto := true
+                    if substantial and fresh and (rx.d == 0 or beyond(distal(z), rx.limitPx, d))
+                        rx.begin(z)
+                    if counterRJ and useRJ and m.realBase and routes != "After CHOCH" and k == RJB and fresh and not m.took and not s.swept and not z.fired
+                        float pool = d == 1 ? q.sellPool : q.buyPool
+                        float aim = not na(m.idm) ? m.idm : pool
+                        if beyond(close, aim, d) and res.rank < 110
+                            res.choice := z
+                            res.rank := 110
+                            res.counterTarget := aim
+                            res.exceptional := true
+                if z.d == d
+                    if fresh and (k == OB or k == OF or k == IMB)
+                        rx.react(z, d)
+                    if eligible and z.inside and z.hits > 0 and z.away and not z.fired
+                        if k == OB and not na(z.subRef) and not z.subRef.valid
+                            z.subHi := na
+                            z.subLo := na
+                            z.subRef := na
+                        bool subOK = k != OB or (na(z.subLo) ? refine != "Require" : overlap(low, high, z.subLo, z.subHi))
+                        int grade = rankZone(z, s, m)
+                        if subOK and grade > res.rank
+                            res.choice := z
+                            res.rank := grade
+    res
+
+method arm(Watch w, Result pick, Setup s) =>
+    Area z = pick.choice
+    int d = z.d
+    float aim = s.goal
+    if pick.exceptional
+        aim := pick.counterTarget
+    else if targetMode == "Opposing POI"
+        aim := pick.opp
+    else if targetMode == "Nearer of both" and not na(pick.opp) and beyond(aim, pick.opp, d)
+        aim := pick.opp
+    float stop = math.round_to_mintick(distal(z) - d * bufferTicks * tick)
+    if beyond(aim, close, d) and beyond(close, stop, d)
+        w.zone := z
+        w.at := bar_index
+        w.cycle := s.serial
+        w.d := d
+        w.stop := stop
+        w.target := aim
+        w.exceptional := pick.exceptional
+        w.fromNear := z.kind == OB and not z.inside
+        w.needChange := w.fromNear or confirmLTF or z.kind == IFC or z.kind == BCD or pick.exceptional
+        w.priority := pick.rank
+        w.active := true
+        z.fired := true
+    w.active
+
+// Startup only. Replay the unchanged structure engine natively on the HTF, with
+// a bounded history. The snapshot's newest candle is HTF[2]: input [1] inside
+// primeState and history [1] on its result. The normal packet consumes HTF[1].
+// Candle records are immutable. Copy the Market object before either side mutates it.
+primeState(bool full) =>
+    var Market stream = Market.new()
+    if not na(time[1]) and (not fixedStart or time[1] >= since)
+        stream.step(Candle.new(time[1], open[1], high[1], low[1], close[1], volume[1]), full)
+        if full and stream.event != 0
+            stream.priorBreak := stream.event
+            stream.priorPrice := stream.crossed
+    stream.copy()
+
+aligned(Market snapshot, int expected) =>
+    not na(snapshot) and not na(snapshot.prev) and not na(expected) and snapshot.prev.t == expected and (not fixedStart or expected >= since)
+
+// A 'var' initializer runs once. No bulk arrays, lower-timeframe replay or all-history loop.
+bool primeMain = secs == 60 and primeMode != "Off"
+bool primeOther = primeMain and primeMode == "Auto"
+var Market seedH = primeMain ? request.security(syminfo.tickerid, tfH, primeState(true)[1], gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_on, calc_bars_count = 320) : na
+var Market seedM = primeOther ? request.security(syminfo.tickerid, tfM, primeState(false)[1], gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_on, calc_bars_count = 256) : na
+var Market seedS = primeOther ? request.security(syminfo.tickerid, tfS, primeState(false)[1], gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_on, calc_bars_count = 288) : na
+var bool usedH = aligned(seedH, htBefore)
+var bool usedM = aligned(seedM, mtBefore)
+var bool usedS = aligned(seedS, stBefore)
+var int initialBreak = usedH ? seedH.priorBreak : 0
+var float initialPrice = usedH ? seedH.priorPrice : na
+var int mainCount = 0
+
+var int held = 0
+var Market major = usedH ? seedH.copy() : Market.new()
+var Market middle = usedM ? seedM.copy() : Market.new()
+var Market small = usedS ? seedS.copy() : Market.new()
+var Market localM = Market.new()
+var History hist = History.new()
+var History midHist = History.new()
+var array<Area> areas = array.new<Area>()
+var array<Area> midAreas = array.new<Area>()
+var Reaction reaction = Reaction.new()
+var Setup setup = Setup.new()
+var Watch watch = Watch.new()
+var int seenH = na
+var int seenM = na
+var int seenS = na
+// Prehistory cannot verify the minute reaction required by a reversal.
+var bool reversedLeg = math.abs(initialBreak) == 2
+var bool validReversal = false
+var int oldDirection = 0
+var int flipStamp = na
+var bool flipCarried = false
+var bool flipUsed = false
+bool freshH = barstate.isconfirmed and not na(ht) and (not fixedStart or ht >= since) and (na(seenH) or ht != seenH)
+bool freshM = barstate.isconfirmed and not na(mt) and (not fixedStart or mt >= since) and (na(seenM) or mt != seenM)
+bool freshS = barstate.isconfirmed and not na(st) and (not fixedStart or st >= since) and (na(seenS) or st != seenS)
+var Bounce demandBounce = Bounce.new()
+var Bounce supplyBounce = Bounce.new()
+Area obUp = na
+Area obDn = na
+int cueUp = 0
+int cueDn = 0
+bool reboundUp = false
+bool reboundDn = false
+bool newFlip = false
+bool flipTrap = false
+bool newTake = false
+bool touched = false
+bool veto = false
+bool blocked = false
+bool candidate = false
+float desiredStop = na
+float desiredTarget = na
+float rewardR = na
+int desiredSide = 0
+string setupName = ""
+if freshS
+    seenS := st
+    small.step(Candle.new(st, so, sh, sl, sc, na), false)
+if freshM
+    seenM := mt
+    Candle mid = Candle.new(mt, mo, mh, ml, mc, na)
+    middle.step(mid, false)
+    if refine != "Off"
+        if midAreas.size() > 0
+            for i = midAreas.size() - 1 to 0
+                Area z = midAreas.get(i)
+                z.visit(ml, mh, mc)
+                if not z.valid
+                    midAreas.remove(i)
+        midHist.gaps(mid, midAreas, false, 10)
+        midHist.record(mid)
+if freshH
+    mainCount += 1
+    seenH := ht
+    Candle b = Candle.new(ht, ho, hh, hl, hc, hv)
+    oldDirection := major.dir
+    Candle oldRoot = major.base
+    Candle oldTip = major.peak
+    major.step(b)
+    hist.liquidity(b, major.dir)
+    hist.gaps(b, areas, true, capacity)
+    hist.specials(b, major, areas, oldDirection, oldRoot, oldTip)
+    hist.record(b)
+    // Keep an untouched, qualified flip through the first continuation break.
+    bool carryFlip = math.abs(major.event) == 1 and validReversal and not na(flipStamp) and not setup.noFlip and not flipCarried and not flipUsed
+    if carryFlip
+        flipCarried := true
+        reaction := Reaction.new()
+    if (major.event != 0 or oldDirection != major.dir) and not carryFlip
+        flipCarried := false
+        flipUsed := false
+        reversedLeg := math.abs(major.event) == 2
+        validReversal := reversedLeg and reaction.d == major.dir
+        flipStamp := na
+        setup.noFlip := false
+        if validReversal and reaction.broken and reaction.brokenTime <= time
+            flipStamp := reaction.turnTime
+            areas.put(FZ, major.dir, reaction.turnLo, reaction.turnHi, flipStamp, hc, capacity)
+            newFlip := true
+        reaction := Reaction.new()
+    if major.dir != 0 and major.serial != setup.serial
+        setup.resetSetup(major, reversedLeg)
+        setup.flipTime := flipStamp
+
+if chartReady
+    localM.step(curr, false)
+    int d = major.dir
+    if d != 0
+        reaction.follow(d)
+        if reaction.d == -d and not na(setup.gate) and not beyond(reaction.level, setup.gate, d)
+            reaction.d := 0
+        float adverse = d == 1 ? low : high
+        float favorable = d == 1 ? high : low
+        // A chart candle may sweep a previously published main level. No forming HTF fields.
+        if setup.swept and (beyond(close, setup.root, -d) or (favorable - setup.goal) * d >= 0)
+            setup.exhausted := true
+        if not setup.swept
+            if major.took
+                setup.goal := major.objective
+            else if beyond(front(major.peak, d), setup.goal, d)
+                setup.goal := front(major.peak, d)
+            bool sweptNow = not na(setup.gate) and beyond(adverse, setup.gate, -d)
+            if major.realBase and (sweptNow or major.took) and not na(setup.gate)
+                setup.lockZones(major, areas, midAreas)
+                newTake := true
+            else if beyond(favorable, setup.goal, d)
+                setup.goal := favorable
+        bool routeOK = reversedLeg ? validReversal and routes != "Continuation" : routes != "After CHOCH"
+        bool eligible = major.realBase and setup.swept and not setup.exhausted and routeOK and not hist.ranging and not beyond(close, setup.root, -d)
+        // Refresh middle refinement only before any contact with this parent.
+        if freshM and setup.swept and setup.hasOB and refine != "Off" and not newTake
+            for z in areas
+                if z.kind == OB and z.cycle == setup.serial and z.hits == 0
+                    z.refineOB(midAreas)
+        Result pick = areas.scan(setup, major, reaction, hist, eligible, freshH or newTake)
+        if radarOn
+            obUp := pick.upZone
+            obDn := pick.downZone
+            cueUp := pick.upStage
+            cueDn := pick.downStage
+            reboundUp := demandBounce.advance(1, obUp, cueUp)
+            reboundDn := supplyBounce.advance(-1, obDn, cueDn)
+        flipTrap := pick.flipLost
+        veto := pick.veto or reaction.d == -d
+        if watch.active
+            bool stale = watch.cycle != setup.serial or not watch.zone.valid or (watch.zone.kind == FZ and setup.noFlip)
+            bool missed = watch.d == 1 ? low <= watch.stop or high >= watch.target : high >= watch.stop or low <= watch.target
+            bool invalidRoute = watch.exceptional ? setup.swept : (veto or not eligible)
+            if stale or missed or invalidRoute
+                watch.active := false
+        if held == 0 and not na(pick.choice) and (pick.exceptional or not veto) and (not flipTrap or pick.choice.kind == OB or pick.choice.kind == FIB) and (not watch.active or pick.rank > watch.priority)
+            touched := watch.arm(pick, setup)
+            if touched and pick.choice.kind == FZ
+                flipUsed := true
+        if watch.active
+            bool okChange = not watch.needChange or (bar_index > watch.at and (localM.event == 2 * watch.d or microEvent == 2 * watch.d))
+            bool okSmall = not smallGate or (small.realBase and small.dir == watch.d)
+            if okChange and okSmall and beyond(watch.target, close, watch.d) and beyond(close, watch.stop, watch.d)
+                desiredSide := watch.d
+                desiredStop := watch.stop
+                desiredTarget := watch.target
+                rewardR := math.abs(desiredTarget - close) / math.abs(close - desiredStop)
+                setupName := (watch.fromNear ? "Near " : "") + (watch.exceptional ? "Counter " : reversedLeg ? "Reversal " : "Trend ") + kindName(watch.zone.kind)
+                candidate := rewardR >= minR and (not preferredR or (rewardR >= 5.0 and rewardR <= 20.0))
+                blocked := not candidate
+                watch.active := false
+
+// Signal state. The two adapters below differ only in execution and risk accounting.
+var float entryPx = na
+var float slPx = na
+var float tpPx = na
+var string activeName = ""
+var string status = "No entry yet"
+bool entered = false
+bool closed = false
+string exitReason = ""
+string riskInfo = ""
+planText(int d, string name, float e, float stop, float goal) =>
+    syminfo.tickerid + " | " + timeframe.period + " | " + sideName(d) + " | " + name + " | close " + fmt(e) + " | SL " + fmt(stop) + " | TP " + fmt(goal)
+
+// Indicator follows one illustrative bracket. Ambiguous bars are explicitly marked.
+if barstate.isconfirmed
+    if held != 0
+        bool stopped = held == 1 ? low <= slPx : high >= slPx
+        bool reached = held == 1 ? high >= tpPx : low <= tpPx
+        if stopped or reached
+            exitReason := stopped and reached ? "Both levels touched | order unknown" : stopped ? "SL" : "TP"
+            closed := true
+            held := 0
+            status := exitReason
+    if candidate and held == 0 and not closed
+        held := desiredSide
+        entryPx := close
+        slPx := desiredStop
+        tpPx := desiredTarget
+        activeName := setupName
+        entered := true
+        status := activeName
+    else if blocked
+        status := "Outside R limits"
+
+// Read-only overlay for the original one-position engine. Events remain close-only.
+// PDF pp. 30, 38, 54, 64. Sort existing levels in trade order, not chart order.
+// Preserve the selected exit and at most two distinct closer milestones.
+// A wick on the entry candle predates its close, so it cannot hit a new milestone.
+ui(string arText, string enText) =>
+    arabic ? arText : enText
+levelIndex(float px) =>
+    int(math.round(px / tick))
+method addLevel(array<float> levels, float px, int direction, float entry, float goal) =>
+    if not na(px) and maxTP > 1
+        float rounded = math.round_to_mintick(px)
+        int key = levelIndex(rounded)
+        if (key - levelIndex(entry)) * direction > 0 and (levelIndex(goal) - key) * direction > 0
+            int n = levels.size()
+            int at = n
+            bool duplicate = false
+            if n > 0
+                for i = 0 to n - 1
+                    int delta = (key - levelIndex(levels.get(i))) * direction
+                    if delta == 0
+                        duplicate := true
+                        break
+                    if delta < 0
+                        at := i
+                        break
+            if not duplicate and at < maxTP - 1
+                levels.insert(at, rounded)
+                if levels.size() >= maxTP
+                    levels.pop()
+    levels.size()
+
+// Cash estimates are separate from signal prices. Both lot columns assume a
+// single full-size position from entry to the indicated level, not a split.
+cash(float amount) =>
+    na(amount) ? "—" : (amount < 0 ? "−$" : "$") + str.tostring(math.abs(amount), "0.00")
+amountPair(float perOz) =>
+    na(perOz) ? "—" : cash(perOz * contractOz * lotsA) + "   /   " + cash(perOz * contractOz * lotsB)
+openQuote(float px, int d) =>
+    float factor = quoteType == "Mid" ? 0.5 * d : quoteType == "Bid" ? (d == 1 ? 1.0 : 0.0) : (d == 1 ? 0.0 : -1.0)
+    px + factor * spreadUSD
+riskEach(float loss, float qty) =>
+    float dollars = loss * qty * contractOz
+    na(loss) ? "—" : cash(dollars) + " (" + str.tostring(100.0 * dollars / balanceUSD, "0.0") + "%)"
+bool goldView = showCash and str.contains(str.upper(syminfo.ticker), "XAUUSD")
+var int planSide = 0
+var int entryStamp = na
+var int exitStamp = na
+var float exitLevel = na
+var string outcome = ""
+var array<float> targets = array.new<float>()
+var int hitsTP = 0
+var int nTargets = 0
+var float t1 = na
+var float t2 = na
+var float t3 = na
+var float planLoss = na
+var float planFill = na
+var float marginOz = na
+int priorHits = hitsTP
+bool unclear = closed and exitReason != "SL" and exitReason != "TP"
+if entered
+    planSide := held
+    entryStamp := time_close
+    exitStamp := na
+    exitLevel := na
+    outcome := ""
+    hitsTP := 0
+    priorHits := 0
+    targets.clear()
+    if not watch.exceptional and maxTP > 1
+        targets.addLevel(setup.goal, held, entryPx, tpPx)
+        for z in areas
+            if z.valid and z.d == -held and z.kind != FZ and z.kind != FIB and z.away and not z.inside
+                targets.addLevel(prox(z), held, entryPx, tpPx)
+    targets.push(tpPx)
+    nTargets := targets.size()
+    t1 := targets.get(0)
+    t2 := nTargets >= 2 ? targets.get(1) : na
+    t3 := nTargets >= 3 ? targets.get(2) : na
+    planLoss := math.abs(entryPx - slPx) + spreadUSD
+    planFill := openQuote(entryPx, planSide)
+    marginOz := math.abs(planFill) / leverageX
+else if barstate.isconfirmed and (held != 0 or closed) and (not closed or exitReason == "TP")
+    while hitsTP < nTargets
+        float nextPx = targets.get(hitsTP)
+        if planSide == 1 ? high >= nextPx : low <= nextPx
+            hitsTP += 1
+        else
+            break
+if closed
+    exitStamp := time_close
+    exitLevel := exitReason == "TP" ? tpPx : exitReason == "SL" ? slPx : na
+    outcome := unclear ? "TP / SL ?" : exitReason
+bool hitFirst = nTargets > 1 and priorHits == 0 and hitsTP >= 1 and not entered
+bool hitSecond = nTargets > 2 and priorHits < 2 and hitsTP >= 2 and not entered
+
+
+// Close-only events. No label is shifted back to a pivot or candle of origin.
+bool bosUp = freshH and major.event == 1
+bool bosDn = freshH and major.event == -1
+bool changeUp = freshH and major.event == 2
+bool changeDn = freshH and major.event == -2
+bool wickOnly = freshH and major.wick != 0
+bool buy = entered and held == 1
+bool sell = entered and held == -1
+bool onTrade = held != 0 or closed
+bool fibOn = showFib and useFib and setup.swept and not setup.exhausted and not setup.hasOB
+bool internalUp = barstate.isconfirmed and (microEvent == 2 or localM.event == 2)
+bool internalDn = barstate.isconfirmed and (microEvent == -2 or localM.event == -2)
+float protectedPx = major.realBase ? back(major.base, major.dir) : na
+float guide = major.realBase and not setup.exhausted ? setup.goal : na
+plot(showStruct ? protectedPx : na, "Protected swing", color.new(#717F95, 20), 2, plot.style_stepline, force_overlay = true)
+plot(showStruct ? guide : na, "Swing objective", color.new(#6B8ECD, 25), 1, plot.style_stepline, force_overlay = true)
+plot(showStruct and not setup.swept ? setup.gate : na, "Unswept IDM", amber, 2, plot.style_linebr, force_overlay = true)
+plot(showDetails and major.eng != major.idm ? major.eng : na, "First pullback (ENFLD)", #9084CE, 1, plot.style_linebr, force_overlay = true)
+plot(showDetails ? major.trap : na, "Internal trap", #C07297, 1, plot.style_linebr, force_overlay = true)
+plot(showDetails ? hist.buyPool : na, "Buy-side pool", color.new(bear, 45), 1, plot.style_linebr, force_overlay = true)
+plot(showDetails ? hist.sellPool : na, "Sell-side pool", color.new(bull, 45), 1, plot.style_linebr, force_overlay = true)
+p70 = plot(fibOn ? setup.f70 : na, "Fib 0.70", #9385CF, 1, plot.style_linebr, force_overlay = true)
+plot(fibOn ? setup.f75 : na, "Fib 0.75", color.new(#9385CF, 44), 1, plot.style_linebr, force_overlay = true)
+plot(fibOn ? setup.f80 : na, "Fib 0.80", color.new(#9385CF, 44), 1, plot.style_linebr, force_overlay = true)
+p85 = plot(fibOn ? setup.f85 : na, "Fib 0.85", #9385CF, 1, plot.style_linebr, force_overlay = true)
+fill(p70, p85, color.new(#9385CF, 91), title = "Fallback", fillgaps = false)
+plot(onTrade ? entryPx : na, "Entry", #7C98CD, 2, plot.style_linebr, force_overlay = true)
+plot(onTrade ? slPx : na, "Stop", bear, 2, plot.style_linebr, force_overlay = true)
+plot(onTrade ? tpPx : na, "Target", bull, 2, plot.style_linebr, force_overlay = true)
+plot(entered ? rewardR : na, "Planned R", display = display.data_window, force_overlay = true)
+plot(major.realBase ? major.dir : 0, "Main direction", display = display.data_window, force_overlay = true)
+plot(middle.realBase ? middle.dir : 0, "Middle direction", display = display.data_window, force_overlay = true)
+plot(small.realBase ? small.dir : 0, "Small direction", display = display.data_window, force_overlay = true)
+plot(showStruct and setup.swept and not setup.exhausted and not na(setup.firstOB) and setup.firstOB.valid ? prox(setup.firstOB) : na, "First OB", color.new(#70A4C7, 25), 1, plot.style_linebr, force_overlay = true)
+plot(showStruct and setup.swept and not setup.exhausted and not na(setup.deepOB) and setup.deepOB.valid ? prox(setup.deepOB) : na, "Deep OB", color.new(#70A4C7, 25), 1, plot.style_linebr, force_overlay = true)
+plotshape(buy, "Long entry", shape.labelup, location.belowbar, bull, text = "BUY", textcolor = color.white, size = size.tiny, force_overlay = true)
+plotshape(sell, "Short entry", shape.labeldown, location.abovebar, bear, text = "SELL", textcolor = color.white, size = size.tiny, force_overlay = true)
+plotshape(closed, "Bracket exit", shape.xcross, location.abovebar, #8D97AC, size = size.tiny, force_overlay = true)
+plotshape(showChart and internalUp, "Chart change up", shape.triangleup, location.belowbar, bull, size = size.tiny, force_overlay = true)
+plotshape(showChart and internalDn, "Chart change down", shape.triangledown, location.abovebar, bear, size = size.tiny, force_overlay = true)
+
+string note = ""
+if freshH
+    if major.event != 0
+        string eventName = math.abs(major.event) == 2 ? "CHOCH" : "BOS"
+        string swingName = major.event == 1 ? " · RB" : major.event == -1 ? " · RTP" : major.wasBreaker ? " · BB" : " · MB"
+        note += eventName + (major.dir == 1 ? " ↑" : " ↓") + swingName + (major.delayed ? " · 3" : "") + "  " + fmt(major.crossed)
+    if showDetails
+        if wickOnly
+            note += "\nSweep / IFC"
+        if major.vid != 0
+            note += "\nVIDM " + str.tostring(major.vid)
+        if major.inner
+            note += "\nIDMT only"
+        if major.falseBreak
+            note += major.dir == 1 ? "\nBNR · no BOS" : "\nTNR · no BOS"
+        if major.engHit
+            note += "\nFirst pullback taken"
+        if str.length(hist.notes) > 0
+            note += "\n" + hist.notes
+if newTake
+    note += "\nIDM taken"
+if newFlip or flipTrap
+    note += newFlip ? "\nFlip formed" : "\nFlip rejected"
+// The optional swing text is display-only. It does not trigger an alert.
+string shownNote = note
+if freshH and showSwings and not showDetails and str.length(hist.notes) > 0
+    shownNote += "\n" + hist.notes
+var array<label> marks = array.new<label>()
+if barstate.isconfirmed and showStruct and historyLabels > 0 and str.length(shownNote) > 0
+    if marks.size() >= historyLabels
+        label.delete(marks.shift())
+    bool up = major.dir == 1
+    label tag = label.new(time, up ? low : high, str.trim(shownNote), xloc = xloc.bar_time, yloc = yloc.price, force_overlay = true, style = up ? label.style_label_up : label.style_label_down, color = color.new(up ? bull : bear, 14), textcolor = color.white, size = size.tiny)
+    marks.push(tag)
+
+
+// Line and label IDs are held by plan. The chart's time and price are the
+// only coordinates. A live ray is capped at the close of the exit candle.
+// Nothing requests the visible window or shifts a tag to a future bar.
+const color blueEntry = #4478C8
+var array<line> strokes = array.new<line>()
+var array<label> tickets = array.new<label>()
+var array<int> planSizes = array.new<int>()
+var array<label> exitTags = array.new<label>()
+
+drawPrice(float px, string caption, color ink, bool minor, bool faceLeft) =>
+    if chartLevels
+        line ray = line.new(time, px, time_close, px, xloc = xloc.bar_time, extend = extend.right, color = ink, style = minor ? line.style_dashed : line.style_solid, width = minor ? 1 : 2, force_overlay = true)
+        strokes.push(ray)
+    if priceTags
+        label tag = label.new(time, px, caption + "  " + fmt(px), xloc = xloc.bar_time, yloc = yloc.price, style = faceLeft ? label.style_label_right : label.style_label_left, color = color.new(ink, 6), textcolor = color.white, size = size.small, force_overlay = true)
+        tickets.push(tag)
+    0
+
+if entered and (chartLevels or priceTags)
+    if planSizes.size() >= savedPlans
+        int oldestCount = planSizes.shift()
+        for i = 1 to oldestCount
+            if chartLevels
+                line.delete(strokes.shift())
+            if priceTags
+                label.delete(tickets.shift())
+        if priceTags and exitTags.size() > 0
+            label.delete(exitTags.shift())
+    planSizes.push(2 + nTargets)
+    drawPrice(entryPx, held == 1 ? "BUY" : "SELL", blueEntry, false, true)
+    drawPrice(slPx, "SL", bear, false, false)
+    for i = 0 to nTargets - 1
+        drawPrice(targets.get(i), "TP" + str.tostring(i + 1), bull, i < nTargets - 1, i % 2 == 1)
+if closed
+    if chartLevels
+        int startLine = strokes.size() - nTargets - 2
+        for i = startLine to strokes.size() - 1
+            line ray = strokes.get(i)
+            line.set_x2(ray, time_close)
+            line.set_extend(ray, extend.none)
+    if priceTags
+        color exitInk = unclear ? amber : exitReason == "TP" ? bull : bear
+        string exitNote = unclear ? "EXIT · TP / SL ?" : "EXIT · " + outcome + "  " + fmt(exitLevel)
+        label lastTag = label.new(time, unclear ? close : exitLevel, exitNote, xloc = xloc.bar_time, yloc = yloc.price, style = planSide == 1 ? label.style_label_down : label.style_label_up, color = color.new(exitInk, 6), textcolor = color.white, size = size.small, force_overlay = true)
+        exitTags.push(lastTag)
+plotshape(priceTags and hitFirst ? t1 : na, "TP1 milestone", shape.circle, location.absolute, bull, size = size.tiny, text = "1", textcolor = bull, force_overlay = true)
+plotshape(priceTags and hitSecond ? t2 : na, "TP2 milestone", shape.circle, location.absolute, bull, size = size.tiny, text = "2", textcolor = bull, force_overlay = true)
+
+// Analysis remains independent of the trade record and its exit.
+var string lastBreak = initialBreak == 0 ? "—" : (math.abs(initialBreak) == 2 ? "CHOCH" : "BOS") + (initialBreak > 0 ? " ↑  " : " ↓  ") + fmt(initialPrice)
+var int breakSide = initialBreak > 0 ? 1 : initialBreak < 0 ? -1 : 0
+if freshH and major.event != 0
+    breakSide := major.dir
+    lastBreak := (math.abs(major.event) == 2 ? "CHOCH" : "BOS") + (breakSide == 1 ? " ↑  " : " ↓  ") + fmt(major.crossed)
+
+// Keep each zone at its publication time and original price boundaries.
+// Retain the same object until the area expires or leaves the display budget.
+var array<box> tiles = array.new<box>()
+var array<string> tileKeys = array.new<string>()
+var table board = table.new(position.top_right, 2, 29, bgcolor = #101B2B, frame_color = #40516B, frame_width = 1, force_overlay = true)
+row(table t, int i, string key, string value, color ink) =>
+    color bg = i == 0 or i == 8 or i == 18 ? #213550 : i % 2 == 0 ? #152337 : #111E30
+    table.cell(t, 0, i, key, text_color = #C0D2E8, text_size = size.small, bgcolor = bg, text_halign = text.align_left)
+    table.cell(t, 1, i, value, text_color = ink, text_size = size.small, bgcolor = bg, text_halign = text.align_right)
+bias(Market m) =>
+    m.realBase ? (m.dir == 1 ? ui("صاعد", "Up") : ui("هابط", "Down")) : "…"
+zoneText(Area z) =>
+    na(z) ? "—" : kindName(z.kind) + "  " + fmt(z.lo) + " – " + fmt(z.hi)
+tpText(int number, float px) =>
+    string mark = hitsTP >= number ? "✓  " : ""
+    if outcome == "TP / SL ?" and hitsTP < number
+        mark := "?  "
+    na(px) ? "—" : mark + fmt(px) + (number == nTargets ? ui("  نهائي", "  final") : "")
+timeNote(int stamp) =>
+    na(stamp) ? "" : "  " + str.format_time(stamp, "dd/MM HH:mm", "UTC+3")
+netOz(float px) =>
+    (px - entryPx) * planSide - spreadUSD
+
+// These markers never write to held, setup, reaction, eligibility or the exit model.
+bool earlyUp = cueUp == 1
+bool earlyDn = cueDn == 1
+bool nearUp = cueUp == 2
+bool nearDn = cueDn == 2
+plotshape(radarTags and earlyUp, "Approaching demand", shape.circle, location.belowbar, #E7B75A, size = size.tiny, force_overlay = true)
+plotshape(radarTags and earlyDn, "Approaching supply", shape.circle, location.abovebar, #E7B75A, size = size.tiny, force_overlay = true)
+plotshape(radarTags and nearUp, "Near demand", shape.diamond, location.belowbar, #4ADAC4, size = size.tiny, text = "NEAR", textcolor = #4ADAC4, force_overlay = true)
+plotshape(radarTags and nearDn, "Near supply", shape.diamond, location.abovebar, #FE98A0, size = size.tiny, text = "NEAR", textcolor = #FE98A0, force_overlay = true)
+plotshape(radarTags and reboundUp, "Demand bounce", shape.labelup, location.belowbar, #126B73, size = size.tiny, text = "ارتداد ↑", textcolor = color.white, force_overlay = true)
+plotshape(radarTags and reboundDn, "Supply bounce", shape.labeldown, location.abovebar, #984287, size = size.tiny, text = "ارتداد ↓", textcolor = color.white, force_overlay = true)
+
+monitorText(Bounce b, int d, int stage, Area cue, bool fired) =>
+    string value = "—"
+    if fired
+        value := ui("ارتداد مؤكد  ", "Bounce  ") + fmt(b.lastEdge)
+    else if b.active
+        value := (d == 1 ? ui("إغلاق فوق  ", "Close above  ") : ui("إغلاق تحت  ", "Close below  ")) + fmt(b.trigger) + "  ·  " + str.tostring(math.max(0, bounceBars - (bar_index - b.at)))
+    else if stage == 1 and not na(cue)
+        value := ui("اقتراب  ", "Early  ") + fmt(prox(cue))
+    else if not na(b.lastAt)
+        value := ui("آخر ارتداد ", "Last ") + fmt(b.lastEdge) + timeNote(b.lastAt)
+    value
+
+if barstate.islastconfirmedhistory or (barstate.islast and barstate.isconfirmed)
+    if showBands
+        array<string> keep = array.new<string>()
+        if areas.size() > 0
+            for pass = 1 to 2
+                for i = areas.size() - 1 to 0
+                    if keep.size() >= drawings
+                        break
+                    Area z = areas.get(i)
+                    bool selected = setup.swept and not setup.exhausted and z.d == setup.d and rankZone(z, setup, major) > 0
+                    bool render = pass == 1 ? selected : not selected and (showDetails or z.kind == OB or z.kind == FZ)
+                    if render
+                        string key = str.tostring(z.pub) + "/" + str.tostring(z.born) + "/" + str.tostring(z.kind) + "/" + str.tostring(z.d)
+                        string role = z.kind == OB ? (selected ? (z.role == 1 ? " first" : " deep") : "") + " " + str.tostring(z.hits) + "/2" : ""
+                        color ink = z.d == 1 ? bull : bear
+                        string title = kindName(z.kind) + role + (selected and not na(z.subLo) ? " · M " + fmt(z.subLo) + "–" + fmt(z.subHi) : "")
+                        color edge = color.new(ink, selected ? 28 : 76)
+                        color wash = color.new(ink, selected ? 83 : 94)
+                        int idx = tileKeys.indexof(key)
+                        if idx == -1
+                            box tile = box.new(z.pub, z.hi, time_close, z.lo, xloc = xloc.bar_time, border_color = edge, bgcolor = wash, text = title, text_size = size.tiny, text_color = ink, text_halign = text.align_right, force_overlay = true)
+                            tiles.push(tile)
+                            tileKeys.push(key)
+                        else
+                            box tile = tiles.get(idx)
+                            box.set_right(tile, time_close)
+                            box.set_text(tile, title)
+                            box.set_border_color(tile, edge)
+                            box.set_bgcolor(tile, wash)
+                        keep.push(key)
+        if tileKeys.size() > 0
+            for i = tileKeys.size() - 1 to 0
+                if not keep.includes(tileKeys.get(i))
+                    box.delete(tiles.remove(i))
+                    tileKeys.remove(i)
+    if panelOn
+        Area supply = na
+        Area demand = na
+        float supplyDistance = na
+        float demandDistance = na
+        for z in areas
+            if z.valid and z.kind == OB and not beyond(close, distal(z), -z.d)
+                float dist = math.max((close - prox(z)) * z.d, 0.0)
+                if z.d == 1 and (na(demandDistance) or dist <= demandDistance)
+                    demand := z
+                    demandDistance := dist
+                if z.d == -1 and (na(supplyDistance) or dist <= supplyDistance)
+                    supply := z
+                    supplyDistance := dist
+        color whiteInk = #E2EBF7
+        color greenInk = #4BDAC0
+        color redInk = #FF8595
+        color goldInk = #F9C367
+        color trendInk = major.realBase ? (major.dir == 1 ? greenInk : redInk) : goldInk
+        string mode = hist.ranging ? ui("نطاق", "Range") : reversedLeg ? (validReversal ? ui("انعكاس", "Reversal") : ui("انعكاس غير مؤكد", "Unqualified turn")) : ui("اتجاه", "Trend")
+        string state = setup.swept ? ui("انتظار منطقة", "Await area") : ui("انتظار سحب IDM", "Await IDM")
+        if fixedStart and not dataOn
+            state := ui("قبل تاريخ البداية", "Before start")
+        else if not major.realBase
+            state := mainCount == 0 ? ui("انتظار أول شمعة مغلقة", "No closed main bar yet") : ui("انتظار أول كسر مؤكد", "Waiting for first BOS")
+        else if blocked
+            state := ui("خارج شروط العائد", "Outside R limits")
+        else if watch.active
+            bool smallPending = smallGate and (not small.realBase or small.dir != watch.d)
+            state := smallPending ? ui("انتظار الفريم الأصغر", "Await small frame") : ui("انتظار تأكيد CHOCH", "Await chart CHOCH")
+        else if veto
+            state := ui("منطقة معاكسة", "Opposing POI")
+        else if hist.ranging
+            state := ui("انتظار خروج من النطاق", "Wait for range break")
+        else if reversedLeg and not validReversal
+            state := ui("لا يوجد انعكاس مؤهل", "Reversal not qualified")
+        else if (reversedLeg and routes == "Continuation") or (not reversedLeg and routes == "After CHOCH")
+            state := ui("طريقة الدخول مستبعدة", "Route disabled")
+        else if setup.exhausted
+            state := ui("انتهت الموجة", "Leg finished")
+        else if held != 0
+            state := ui("متابعة الصفقة", "Tracking plan")
+        string decision = status == "No entry yet" ? ui("لا يوجد دخول سابق", status) : status == "Outside R limits" ? ui("خارج شروط العائد", status) : status == "Both levels touched | order unknown" ? "TP / SL ?" : status
+        string stateTitle = held != 0 ? ui("صفقة مفتوحة", "Open plan") : planSide == 0 ? ui("لا توجد صفقة", "No trade yet") : ui("آخر صفقة مغلقة", "Last closed plan")
+        string action = planSide == 0 ? "—" : (planSide == 1 ? "BUY" : "SELL") + "  ·  " + activeName
+        string exitText = held != 0 ? ui("لم تخرج بعد", "Open") : planSide == 0 ? "—" : na(exitLevel) ? ui("لمس الاثنين · الترتيب مجهول", "TP / SL order unknown") : outcome + "  " + fmt(exitLevel)
+        row(board, 0, "ADAMAS+  ·  6.3", profile + "  ·  " + timeframe.period + "   |   UTC+3", whiteInk)
+        row(board, 1, stateTitle, action, planSide == 0 ? whiteInk : planSide == 1 ? greenInk : redInk)
+        row(board, 2, ui("الدخول", "Entry") + timeNote(entryStamp), fmt(entryPx), #9ABEFF)
+        row(board, 3, "SL  ·  " + ui("وقف الخسارة", "Stop"), fmt(slPx), redInk)
+        row(board, 4, "TP1", tpText(1, t1), greenInk)
+        row(board, 5, "TP2", tpText(2, t2), greenInk)
+        row(board, 6, "TP3", tpText(3, t3), greenInk)
+        row(board, 7, ui("الخروج", "Exit") + timeNote(exitStamp), exitText, outcome == "SL" ? redInk : outcome == "TP" ? greenInk : goldInk)
+        row(board, 8, ui("التحليل الحالي", "Current analysis"), tfH + "  /  " + tfM + "  /  " + tfS, whiteInk)
+        row(board, 9, ui("الاتجاه", "Direction"), bias(major) + " · " + bias(middle) + " · " + bias(small), trendInk)
+        row(board, 10, mode, state, veto or blocked ? goldInk : whiteInk)
+        row(board, 11, ui("آخر كسر مؤكد", "Last break"), lastBreak, breakSide == 1 ? greenInk : breakSide == -1 ? redInk : whiteInk)
+        row(board, 12, "IDM", fmt(setup.gate) + (setup.swept ? "  ✓" : ""), goldInk)
+        row(board, 13, hist.ranging ? ui("النطاق", "Range") : ui("المحمي / الموجة", "Protected / swing"), hist.ranging ? fmt(hist.rangeL) + "  /  " + fmt(hist.rangeH) : fmt(protectedPx) + "  /  " + fmt(guide), whiteInk)
+        row(board, 14, ui("أقرب عرض", "Nearest supply OB"), zoneText(supply), redInk)
+        row(board, 15, ui("أقرب طلب", "Nearest demand OB"), zoneText(demand), greenInk)
+        row(board, 16, (watch.active and watch.fromNear ? ui("مراقبة قرب", "Near setup") : ui("مراقبة", "Watching")) + "   " + str.tostring(areas.size()) + "/" + str.tostring(capacity), watch.active ? zoneText(watch.zone) : "—", goldInk)
+        row(board, 17, ui("آخر قرار · إغلاق الشمعة", "Last decision · close"), decision, #B1C9E9)
+        if goldView
+            float maxOz = contractOz * math.max(lotsA, lotsB)
+            bool marginWarn = planSide != 0 and (marginOz + spreadUSD) * maxOz >= balanceUSD
+            bool lossWarn = planSide != 0 and planLoss * maxOz >= balanceUSD
+            string sizePair = str.tostring(lotsA, "0.00##") + "   /   " + str.tostring(lotsB, "0.00##")
+            row(board, 18, cash(balanceUSD) + "   ·   1:" + str.tostring(leverageX), "Lot   " + sizePair, whiteInk)
+            row(board, 19, ui("تكلفة السبريد", "Spread cost"), amountPair(spreadUSD), goldInk)
+            row(board, 20, marginWarn ? ui("⚠ هامش مرتفع", "⚠ Margin") : ui("الهامش التقديري", "Est. margin"), amountPair(marginOz), marginWarn ? redInk : whiteInk)
+            row(board, 21, lossWarn ? ui("⚠ خسارة SL", "⚠ SL loss") : ui("خسارة SL", "SL loss"), riskEach(planLoss, lotsA) + "  /  " + riskEach(planLoss, lotsB), redInk)
+            row(board, 22, ui("صافي TP1", "Net TP1"), amountPair(netOz(t1)), netOz(t1) > 0 ? greenInk : goldInk)
+            row(board, 23, ui("صافي TP2", "Net TP2"), amountPair(netOz(t2)), netOz(t2) > 0 ? greenInk : goldInk)
+            row(board, 24, ui("صافي TP3", "Net TP3"), amountPair(netOz(t3)), netOz(t3) > 0 ? greenInk : goldInk)
+            row(board, 25, ui("دخول تقديري", "Est. fill") + " · " + quoteType, fmt(planFill), #9ABEFF)
+
+        if secs == 60
+            string historyState = not primeMain ? ui("محلي", "Chart") : usedH ? ui("سجل سابق", "HTF seed") : ui("سجل الشارت", "Chart only")
+            row(board, 26, ui("الهيكل", "Structure") + " · " + tfH, historyState + (major.realBase ? ui(" · مؤكد", " · ready") : ui(" · بانتظار كسر", " · wait BOS")), major.realBase ? greenInk : goldInk)
+        if radarOn
+            row(board, 27, ui("رصد الطلب", "Demand monitor"), monitorText(demandBounce, 1, cueUp, obUp, reboundUp), greenInk)
+            row(board, 28, ui("رصد العرض", "Supply monitor"), monitorText(supplyBounce, -1, cueDn, obDn, reboundDn), redInk)
+
+// Merge same-close information into one dynamic notification. Static alert
+// conditions below can alternatively be selected separately by side and stage.
+if barstate.isconfirmed
+    string message = ""
+    if sendPlans and entered
+        string extra = nTargets > 1 ? " | TP1 " + fmt(t1) + " | TP2 " + fmt(t2) + (nTargets == 3 ? " | TP3 " + fmt(t3) : "") : ""
+        message := planText(held, activeName, entryPx, slPx, tpPx) + extra
+    else if sendPlans and closed
+        message := syminfo.tickerid + " | EXIT | " + exitReason + " | " + activeName
+    else if notifySteps and (hitFirst or hitSecond)
+        string stageText = hitFirst and hitSecond ? "TP1 " + fmt(t1) + " + TP2 " + fmt(t2) : hitSecond ? "TP2 " + fmt(t2) : "TP1 " + fmt(t1)
+        message := syminfo.tickerid + " | Touched " + stageText + " | Final " + fmt(tpPx)
+    else if sendSteps and (touched or str.length(note) > 0 or wickOnly)
+        string detail = touched ? (watch.fromNear ? "Near watch " : "Watch ") + kindName(watch.zone.kind) : str.length(note) > 0 ? str.trim(note) : "Wick sweep"
+        message := syminfo.tickerid + " | " + tfH + " | " + detail
+    if radarAlerts and (earlyUp or earlyDn or nearUp or nearDn or reboundUp or reboundDn)
+        string radarText = ""
+        if earlyUp or nearUp
+            radarText += (earlyUp ? " | EARLY" : " | NEAR") + " demand " + fmt(prox(obUp)) + " gap " + fmt(low - obUp.hi)
+        if earlyDn or nearDn
+            radarText += (earlyDn ? " | EARLY" : " | NEAR") + " supply " + fmt(prox(obDn)) + " gap " + fmt(obDn.lo - high)
+        if reboundUp
+            radarText += " | BOUNCE UP " + fmt(demandBounce.lastEdge)
+        if reboundDn
+            radarText += " | BOUNCE DOWN " + fmt(supplyBounce.lastEdge)
+        message += (str.length(message) == 0 ? syminfo.tickerid + " | " + timeframe.period : "") + " | OB INFO" + radarText + " | close " + fmt(close)
+    if str.length(message) > 0
+        alert(message, alert.freq_once_per_bar_close)
+
+alertcondition(buy, "Adamas Long", 'LONG {{ticker}} | entry {{plot("Entry")}} | SL {{plot("Stop")}} | TP {{plot("Target")}}')
+alertcondition(sell, "Adamas Short", 'SHORT {{ticker}} | entry {{plot("Entry")}} | SL {{plot("Stop")}} | TP {{plot("Target")}}')
+alertcondition(closed, "Adamas Exit", "Bracket touched on {{ticker}}")
+alertcondition(bosUp or bosDn, "Main BOS", "Confirmed BOS on {{ticker}}")
+alertcondition(changeUp or changeDn, "Main CHOCH", "Confirmed CHOCH on {{ticker}}")
+alertcondition(wickOnly, "Main IFC", "Wick-only liquidity sweep on {{ticker}}")
+alertcondition(newTake, "Inducement taken", "Main IDM swept on {{ticker}}")
+alertcondition(touched and not watch.fromNear, "Zone reached", "Eligible area touched on {{ticker}}")
+alertcondition(newFlip, "Flip formed", "Main flip formed on {{ticker}}")
+alertcondition(flipTrap, "Flip discarded", "Flip reached without intervening IDM on {{ticker}}")
+alertcondition(hitFirst, "Intermediate TP1", "First milestone touched on {{ticker}}")
+alertcondition(hitSecond, "Intermediate TP2", "Second milestone touched on {{ticker}}")
+alertcondition(earlyUp, "Early demand", "Approaching demand on {{ticker}} {{interval}}")
+alertcondition(earlyDn, "Early supply", "Approaching supply on {{ticker}} {{interval}}")
+alertcondition(nearUp, "Near demand", "Near demand, no physical touch on {{ticker}} {{interval}}")
+alertcondition(nearDn, "Near supply", "Near supply, no physical touch on {{ticker}} {{interval}}")
+alertcondition(reboundUp, "Demand rebound", "Demand rebound on {{ticker}} {{interval}} | observation only")
+alertcondition(reboundDn, "Supply rebound", "Supply rebound on {{ticker}} {{interval}} | observation only")
+alertcondition(touched and watch.fromNear, "Near setup armed", "Eligible near OB | waiting for later CHOCH on {{ticker}}")
